@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         klingo
 // @namespace    http://tampermonkey.net/klingo
-// @version      1.5
+// @version      1.6
 // @description  🐒
 // @match        https://*.klingo.app/*
 // @updateURL    https://raw.githubusercontent.com/mtialison/klingo/main/klingo.user.js
@@ -11801,8 +11801,7 @@ const tmConfirmationCalendarAdapter = (() => {
 (function () {
   'use strict';
   const COMBINED_STATUS = 'tm-open-sent';
-  let optionObserver = null;
-  let optionObserverHost = null;
+  const patchedViews = new WeakSet();
 
   async function fetchCombinedStatusPage(axios, filters, cancelToken) {
     const compare = combinedComparator(filters);
@@ -11981,77 +11980,57 @@ const tmConfirmationCalendarAdapter = (() => {
     vue.load = wrapped;
   }
 
-  function isNativeStatusSelect(select) {
-    if (!select?.options) return false;
-    const labels = new Set(Array.from(select.options, option => option.textContent.trim()));
-    return labels.has('Todos os Status Ativos...') && labels.has('Aberto') && labels.has('Enviado');
+  function findStatusControl(vnode) {
+    if (!vnode) return null;
+    const props = vnode.componentOptions?.propsData;
+    if (vnode.data?.model?.expression === 'filtros.status' &&
+        props?.type === 'select' && props.optionsData === 'id' && Array.isArray(props.optionsList)) {
+      return props;
+    }
+    for (const child of vnode.children || vnode.componentOptions?.children || []) {
+      const match = findStatusControl(child);
+      if (match) return match;
+    }
+    return null;
   }
 
-  function containsNativeStatusSelect(node) {
-    if (!node || (node.nodeType !== 1 && node.nodeType !== 11)) return false;
-    if (node.matches?.('select') && isNativeStatusSelect(node)) return true;
-    return Array.from(node.querySelectorAll?.('select') || []).some(isNativeStatusSelect);
-  }
+  function hookStatusRender(vue) {
+    const render = vue.$options.render;
+    const combined = { id: COMBINED_STATUS, search: 'Aberto + Enviado' };
+    let renderedOptions = null;
+    vue.$options.render = function () {
+      const vnode = render.apply(this, arguments);
+      const control = findStatusControl(vnode);
+      if (!control) return vnode;
+      const native = control.optionsList;
+      if (native.some(option => option.id === COMBINED_STATUS)) return vnode;
+      const openIndex = native.findIndex(option => String(option.id) === '0');
+      if (openIndex < 0 || !native.some(option => String(option.id) === '6')) return vnode;
 
-  function isStatusSelectMutation(record) {
-    const target = record.target?.nodeType === 1 ? record.target : record.target?.parentElement;
-    if (isNativeStatusSelect(target?.closest?.('select'))) return true;
-    return [...record.addedNodes, ...record.removedNodes].some(containsNativeStatusSelect);
-  }
-
-  function stopObservingStatusOptions() {
-    optionObserver?.disconnect();
-    optionObserver = null;
-    optionObserverHost = null;
-  }
-
-  function observeStatusOptions(host) {
-    if (typeof MutationObserver === 'undefined') return;
-    if (optionObserver && optionObserverHost === host) return;
-    stopObservingStatusOptions();
-    optionObserverHost = host;
-    optionObserver = new MutationObserver(records => {
-      if (records.some(isStatusSelectMutation)) ensureCombinedStatus();
-    });
-    optionObserver.observe(host, { childList: true, subtree: true });
+      // Uma referência estável evita disparar o watch de optionsList a cada render.
+      if (!renderedOptions || renderedOptions.length !== native.length + 1 ||
+          renderedOptions[openIndex] !== combined ||
+          native.some((option, index) => option !== renderedOptions[index + Number(index >= openIndex)])) {
+        renderedOptions = native.slice();
+        renderedOptions.splice(openIndex, 0, combined);
+      }
+      control.optionsList = renderedOptions;
+      return vnode;
+    };
+    patchedViews.add(vue);
+    vue.$forceUpdate();
   }
 
   function ensureCombinedStatus() {
-    const active = document.querySelector('.nav-pills .nav-link.active');
-    if (active?.textContent.trim() !== 'Autorizações') {
-      stopObservingStatusOptions();
+    for (let node = document.getElementById('refresh-button'); node; node = node.parentElement) {
+      const vue = node.__vue__;
+      if (!vue?.filtros || !('status' in vue.filtros) || typeof vue.load !== 'function') continue;
+      if (patchedViews.has(vue)) return;
+      if (typeof vue.$options?.render !== 'function' || !findStatusControl(vue._vnode)) continue;
+
+      hookAuthorizationLoad(vue);
+      hookStatusRender(vue);
       return;
-    }
-    const card = document.getElementById('refresh-button')?.closest('.card');
-    if (!card) {
-      stopObservingStatusOptions();
-      return;
-    }
-    observeStatusOptions(card);
-    const select = Array.from(card?.querySelectorAll('select') || []).find(select => {
-      return isNativeStatusSelect(select);
-    });
-    if (!select) return;
-    let vue = null;
-    for (let node = select; node; node = node.parentElement) {
-      if (node.__vue__?.filtros && typeof node.__vue__.load === 'function') {
-        vue = node.__vue__;
-        break;
-      }
-    }
-    if (!vue) return;
-    hookAuthorizationLoad(vue);
-    if (!Array.from(select.options).some(option => option.value === COMBINED_STATUS)) {
-      const open = Array.from(select.options).find(option => option.value === '0');
-      if (!open) return;
-      const option = document.createElement('option');
-      option.value = COMBINED_STATUS;
-      option.textContent = 'Aberto + Enviado';
-      select.insertBefore(option, open);
-    }
-    // O Vue pode remontar o select após outro filtro mudar.
-    if (vue.filtros.status === COMBINED_STATUS && select.value !== COMBINED_STATUS) {
-      select.value = COMBINED_STATUS;
     }
   }
 
@@ -14104,4 +14083,451 @@ const tmConfirmationCalendarAdapter = (() => {
   });
 
   tmRuntime.register('recarregar agendas ao retornar do log', checkAgendasList, [ROUTE]);
+})();
+
+/* Configurações > Operadoras: preserva a posição da lista ao abrir e fechar o detalhe. */
+(function () {
+  'use strict';
+
+  const LIST_ROUTE = '#/config/operadoras';
+  const STORAGE_KEY = 'tm_operadoras_scroll_return_v1';
+  const STATE_TTL_MS = 10 * 60 * 1000;
+  const RESTORE_WAIT_MS = 4000;
+  let lastRoute = getRoute();
+  let lastListPosition = readScrollPosition();
+  let clickedOperatorName = '';
+  let pendingRestore = null;
+  let fallbackTimer = null;
+
+  function getRoute() {
+    return window.location.hash.split('?')[0];
+  }
+
+  function isOperatorDetailRoute(route) {
+    return /^#\/config\/operadoras\/\d+(?:\/.*)?$/.test(route);
+  }
+
+  function readScrollPosition() {
+    const root = document.scrollingElement || document.documentElement;
+    return {
+      x: Math.max(0, Number(window.scrollX ?? root?.scrollLeft) || 0),
+      y: Math.max(0, Number(window.scrollY ?? root?.scrollTop) || 0)
+    };
+  }
+
+  function normalizeText(value) {
+    return String(value || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function clearSavedState() {
+    try { sessionStorage.removeItem(STORAGE_KEY); } catch (_) { /* storage indisponível */ }
+  }
+
+  function saveState(position) {
+    const state = {
+      version: 1,
+      createdAt: Date.now(),
+      x: position.x,
+      y: position.y,
+      operatorName: clickedOperatorName
+    };
+    try { sessionStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+    catch (_) { /* A restauração fica indisponível se o storage estiver bloqueado. */ }
+  }
+
+  function readSavedState() {
+    try {
+      const state = JSON.parse(sessionStorage.getItem(STORAGE_KEY) || 'null');
+      if (!state || state.version !== 1 || !Number.isFinite(state.createdAt) ||
+          Date.now() - state.createdAt > STATE_TTL_MS ||
+          !Number.isFinite(state.x) || !Number.isFinite(state.y) ||
+          state.x < 0 || state.y < 0) {
+        clearSavedState();
+        return null;
+      }
+      return state;
+    } catch (_) {
+      clearSavedState();
+      return null;
+    }
+  }
+
+  function cancelFallback() {
+    if (fallbackTimer === null) return;
+    window.clearTimeout(fallbackTimer);
+    fallbackTimer = null;
+  }
+
+  function targetOperatorIsRendered(state) {
+    if (!state.operatorName) return false;
+    const expected = normalizeText(state.operatorName);
+    return Array.from(document.querySelectorAll('a'))
+      .some(anchor => normalizeText(anchor.textContent) === expected);
+  }
+
+  function finishRestore(force) {
+    if (!pendingRestore || getRoute() !== LIST_ROUTE) return;
+    if (!force && !targetOperatorIsRendered(pendingRestore)) return;
+
+    const state = pendingRestore;
+    try { window.scrollTo(state.x, state.y); }
+    catch (_) {
+      const root = document.scrollingElement || document.documentElement;
+      if (root) { root.scrollLeft = state.x; root.scrollTop = state.y; }
+    }
+
+    const current = readScrollPosition();
+    const reachedPosition = Math.abs(current.x - state.x) < 2 && Math.abs(current.y - state.y) < 2;
+    if (reachedPosition || force) {
+      pendingRestore = null;
+      cancelFallback();
+      clearSavedState();
+    }
+  }
+
+  function scheduleFallback() {
+    if (fallbackTimer !== null) return;
+    fallbackTimer = window.setTimeout(() => {
+      fallbackTimer = null;
+      finishRestore(true);
+    }, RESTORE_WAIT_MS);
+  }
+
+  function captureOperatorClick(event) {
+    if (getRoute() !== LIST_ROUTE) return;
+    const target = event.target?.nodeType === 1 ? event.target : event.target?.parentElement;
+    const anchor = target?.closest?.('a');
+    if (!anchor) return;
+
+    const name = normalizeText(anchor.textContent);
+    clickedOperatorName = /[A-Za-zÀ-ÖØ-öø-ÿ]/.test(name) && name.length >= 3 ? name : '';
+  }
+
+  function onScroll() {
+    if (getRoute() === LIST_ROUTE) lastListPosition = readScrollPosition();
+  }
+
+  function syncRoute() {
+    const route = getRoute();
+    if (route !== lastRoute) {
+      const previousRoute = lastRoute;
+      if (previousRoute === LIST_ROUTE && isOperatorDetailRoute(route)) {
+        saveState(lastListPosition);
+        pendingRestore = null;
+        cancelFallback();
+      } else if (isOperatorDetailRoute(previousRoute) && route === LIST_ROUTE) {
+        pendingRestore = readSavedState();
+        if (pendingRestore) scheduleFallback();
+        else clearSavedState();
+      } else if (route !== LIST_ROUTE && !isOperatorDetailRoute(route)) {
+        pendingRestore = null;
+        cancelFallback();
+        clearSavedState();
+      }
+
+      if (route !== LIST_ROUTE) clickedOperatorName = '';
+      lastRoute = route;
+    }
+
+    if (route === LIST_ROUTE && pendingRestore) finishRestore(false);
+  }
+
+  document.addEventListener('click', captureOperatorClick, true);
+  window.addEventListener('scroll', onScroll, { passive: true });
+  window.addEventListener('hashchange', syncRoute);
+  window.addEventListener('popstate', syncRoute);
+  window.addEventListener('pageshow', syncRoute);
+
+  tmRuntime.register('restaurar rolagem da lista de operadoras', syncRoute, [LIST_ROUTE]);
+})();
+
+/* Configurações > Operadoras: mostra a listagem sem animação de zoom. */
+(function () {
+  'use strict';
+
+  const LIST_ROUTE = '#/config/operadoras';
+  const ROOT_CLASS = 'tm-operadoras-lista-estatica';
+  const STYLE_ID = 'tm-operadoras-lista-estatica-style';
+
+  function getRoute() {
+    return window.location.hash.split('?')[0];
+  }
+
+  function syncRoute() {
+    document.documentElement.classList.toggle(ROOT_CLASS, getRoute() === LIST_ROUTE);
+  }
+
+  function injectStyle() {
+    if (document.getElementById(STYLE_ID)) return;
+
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+      html.${ROOT_CLASS} #azure-body .layout-main .list-group.az-anime-surgir {
+        animation: none !important;
+      }
+    `;
+    document.head.appendChild(style);
+  }
+
+  injectStyle();
+  syncRoute();
+  window.addEventListener('hashchange', syncRoute);
+  window.addEventListener('popstate', syncRoute);
+  window.addEventListener('pageshow', syncRoute);
+
+  tmRuntime.register('listagem de operadoras sem animação', syncRoute, [LIST_ROUTE]);
+})();
+
+/* Configurações > Operadoras: indica a última operadora visualizada na lista. */
+(function () {
+  'use strict';
+
+  const LIST_ROUTE = '#/config/operadoras';
+  const LIST_SELECTOR = '#azure-body .list-group.az-anime-surgir';
+  const STORAGE_KEY = 'tm_operadoras_ultima_visualizada_v1';
+  const ICON_CLASS = 'tm-ultima-operadora-visualizada';
+  let lastViewedInMemory = null;
+  let lastRoute = getRoute();
+  let pendingOperator = null;
+
+  function getRoute() {
+    return window.location.hash.split('?')[0];
+  }
+
+  function normalizeText(value) {
+    return String(value || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function isOperatorDetailRoute(route) {
+    return /^#\/config\/operadoras\/\d+(?:\/.*)?$/.test(route);
+  }
+
+  function getOperatorFromAnchor(anchor) {
+    const row = anchor?.closest?.('li.list-group-item');
+    if (!row || !row.closest(LIST_SELECTOR)) return null;
+
+    const nameAnchor = row.querySelector('a.h5.card-link');
+    const codeElement = row.querySelector('small.text-muted');
+    const name = normalizeText(nameAnchor?.textContent);
+    const code = normalizeText(codeElement?.textContent);
+    if (!name || !/[A-Za-zÀ-ÖØ-öø-ÿ]/.test(name)) return null;
+
+    return { name, code };
+  }
+
+  function saveLastViewed(operator) {
+    lastViewedInMemory = operator;
+    try {
+      sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ version: 1, ...operator }));
+    } catch (_) { /* Mantém o indicador em memória se o armazenamento da aba estiver bloqueado. */ }
+  }
+
+  function readLastViewed() {
+    if (lastViewedInMemory) return lastViewedInMemory;
+    try {
+      const value = JSON.parse(sessionStorage.getItem(STORAGE_KEY) || 'null');
+      if (!value || value.version !== 1 || typeof value.name !== 'string' ||
+          typeof value.code !== 'string' || !value.name.trim()) return null;
+      return { name: normalizeText(value.name), code: normalizeText(value.code) };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function createIndicator() {
+    const indicator = document.createElement('span');
+    indicator.className = ICON_CLASS;
+    indicator.setAttribute('role', 'img');
+    indicator.setAttribute('aria-label', 'Última operadora visualizada');
+    indicator.setAttribute('title', 'Última operadora visualizada');
+    indicator.innerHTML = `
+      <svg viewBox="0 0 28 28" aria-hidden="true" focusable="false">
+        <circle cx="11" cy="11" r="8" fill="none" stroke="currentColor" stroke-width="2.4" />
+        <path d="M17 17 25 25" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2.8" />
+        <path d="M11 5.7a3.1 3.1 0 0 0-3.1 3.1c0 2.2 3.1 5.9 3.1 5.9s3.1-3.7 3.1-5.9A3.1 3.1 0 0 0 11 5.7Zm0 4.2a1.15 1.15 0 1 1 0-2.3 1.15 1.15 0 0 1 0 2.3Z" fill="currentColor" />
+      </svg>`;
+    return indicator;
+  }
+
+  function injectStyle() {
+    if (document.getElementById(`${ICON_CLASS}-style`)) return;
+    const style = document.createElement('style');
+    style.id = `${ICON_CLASS}-style`;
+    style.textContent = `
+      .${ICON_CLASS} {
+        display: inline-flex;
+        align-items: center;
+        margin-left: 8px;
+        color: #203153;
+        vertical-align: middle;
+      }
+      .${ICON_CLASS} svg {
+        display: block;
+        width: 20px;
+        height: 20px;
+      }
+    `;
+    document.head.appendChild(style);
+  }
+
+  function syncIndicator() {
+    if (getRoute() !== LIST_ROUTE) return;
+
+    const lastViewed = readLastViewed();
+    const rows = Array.from(document.querySelectorAll(`${LIST_SELECTOR} > li.list-group-item`));
+    rows.forEach(row => {
+      const existing = row.querySelector(`.${ICON_CLASS}`);
+      const nameAnchor = row.querySelector('a.h5.card-link');
+      const codeElement = row.querySelector('small.text-muted');
+      const isLastViewed = !!lastViewed &&
+        normalizeText(nameAnchor?.textContent) === lastViewed.name &&
+        normalizeText(codeElement?.textContent) === lastViewed.code;
+
+      if (isLastViewed && !existing) {
+        (codeElement || nameAnchor)?.after(createIndicator());
+      } else if (!isLastViewed && existing) {
+        existing.remove();
+      }
+    });
+  }
+
+  function captureOperatorClick(event) {
+    if (getRoute() !== LIST_ROUTE) return;
+    const target = event.target?.nodeType === 1 ? event.target : event.target?.parentElement;
+    const anchor = target?.closest?.('a');
+    if (anchor) pendingOperator = getOperatorFromAnchor(anchor);
+  }
+
+  function syncRoute() {
+    const route = getRoute();
+    if (lastRoute === LIST_ROUTE && isOperatorDetailRoute(route) && pendingOperator) {
+      saveLastViewed(pendingOperator);
+      pendingOperator = null;
+    } else if (route !== LIST_ROUTE && !isOperatorDetailRoute(route)) {
+      pendingOperator = null;
+    }
+
+    if (route === LIST_ROUTE) syncIndicator();
+    lastRoute = route;
+  }
+
+  injectStyle();
+  document.addEventListener('click', captureOperatorClick, true);
+  window.addEventListener('hashchange', syncRoute);
+  window.addEventListener('popstate', syncRoute);
+  window.addEventListener('pageshow', syncRoute);
+  tmRuntime.register('ícone da última operadora visualizada', syncRoute, [LIST_ROUTE]);
+})();
+
+/* AUTORIZAÇÕES — reabertura exige marcar a solicitação como enviada novamente. */
+(function () {
+  'use strict';
+
+  const ROUTE = '#/autorizacoes/lista';
+  const REGISTER = 'button[title="Registrar Autorização"], button[data-original-title="Registrar Autorização"]';
+  const SAVE = '#autorizarModal.show .modal-footer button.btn-success';
+  const LOCK = 'data-tm-authorization-awaiting-send';
+  const SEND_REQUIRED = 'Marque a solicitação como enviada antes de registrar a autorização.';
+  const CHECK_FAILED = 'Não foi possível conferir o status da solicitação. Atualize a lista e tente novamente.';
+  let list = null;
+  let checking = false;
+  let replaying = null;
+
+  function onListRoute() {
+    return window.location.hash.split('?')[0] === ROUTE;
+  }
+
+  function readRow(button) {
+    const row = button.closest('#lista-pacientes .dashcard');
+    const number = row?.querySelector('.row > .col > div > .text-nowrap > .fa-stamp')?.parentElement;
+    return {
+      id: number?.textContent.trim(),
+      open: number?.parentElement.previousElementSibling?.textContent.trim() === 'Aberto'
+    };
+  }
+
+  function readModalId(button) {
+    return button.closest('#autorizarModal.show')?.querySelector('.modal-title .badge')
+      ?.textContent.trim().replace(/^#\s*/, '');
+  }
+
+  function updateButtons() {
+    list?.querySelectorAll(`${REGISTER}, button[${LOCK}]`).forEach(button => {
+      if (button.matches(REGISTER) && readRow(button).open) {
+        if (!button.disabled) {
+          button.disabled = true;
+          button.setAttribute(LOCK, '');
+        }
+      } else if (button.hasAttribute(LOCK)) {
+        button.disabled = false;
+        button.removeAttribute(LOCK);
+      }
+    });
+  }
+
+  const observer = new MutationObserver(updateButtons);
+
+  function watchList() {
+    const current = onListRoute() ? document.getElementById('lista-pacientes') : null;
+    if (list === current) return;
+    observer.disconnect();
+    list = current;
+    if (!list) return;
+    observer.observe(list, { childList: true, characterData: true, subtree: true });
+    updateButtons();
+  }
+
+  async function currentStatus(id) {
+    for (let node = document.getElementById('refresh-button'); node; node = node.parentElement) {
+      const view = node.__vue__;
+      if (!view?.filtros || !('status' in view.filtros) || !view.axios?.post) continue;
+      const response = await view.axios.post('/aql?a=solicitacao_autorizacoes.index', {
+        q: [{ name: 'solicitacao_autorizacoes.index', id: 'lista',
+          parms: { id_solicitacao_autorizacao: id, autorizar: true } }]
+      }, { timeout: 8000 });
+      const result = response.data?.lista;
+      const record = result?.data?.[0];
+      const status = String(record?.in_status);
+      if (result?.status === 200 && Array.isArray(result.data) && result.data.length === 1 &&
+          String(record.id_solicitacao_autorizacao) === id && /^\d+$/.test(status)) return status;
+      break;
+    }
+    throw new Error(CHECK_FAILED);
+  }
+
+  document.addEventListener('click', async event => {
+    if (!onListRoute()) return;
+    const button = event.target.closest?.('button');
+    if (!button || replaying === button) return;
+    const saving = button.matches(SAVE);
+    if (!saving && (!button.matches(REGISTER) || !button.closest('#lista-pacientes .dashcard'))) return;
+
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (checking) return;
+    const row = saving ? null : readRow(button);
+    if (row?.open) return window.alert(SEND_REQUIRED);
+    const id = saving ? readModalId(button) : row.id;
+    if (!/^[1-9]\d*$/.test(id || '')) return window.alert(CHECK_FAILED);
+
+    const stillCurrent = () => onListRoute() && button.isConnected &&
+      (saving ? readModalId(button) === id : readRow(button).id === id);
+    checking = true;
+    try {
+      const status = await currentStatus(id);
+      if (!stillCurrent()) return;
+      // O status atual prevalece mesmo se a solicitação retiver uma data de envio anterior.
+      if (status === '0' || (!saving && readRow(button).open)) return window.alert(SEND_REQUIRED);
+      replaying = button;
+      button.click();
+    } catch {
+      if (stillCurrent()) window.alert(CHECK_FAILED);
+    } finally {
+      replaying = null;
+      checking = false;
+    }
+  }, true);
+
+  tmRuntime.register('envio antes de registrar autorização', watchList, [ROUTE]);
 })();
