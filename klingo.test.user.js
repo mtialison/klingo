@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         klingo (testes)
 // @namespace    http://tampermonkey.net/klingo-testes
-// @version      2.21
+// @version      2.22
 // @description  🐒
 // @match        https://*.klingo.app/*
 // @updateURL    https://raw.githubusercontent.com/mtialison/klingo/testes-codex/klingo.test.user.js
@@ -11801,8 +11801,7 @@ const tmConfirmationCalendarAdapter = (() => {
 (function () {
   'use strict';
   const COMBINED_STATUS = 'tm-open-sent';
-  let optionObserver = null;
-  let optionObserverHost = null;
+  const patchedViews = new WeakSet();
 
   async function fetchCombinedStatusPage(axios, filters, cancelToken) {
     const compare = combinedComparator(filters);
@@ -11981,77 +11980,57 @@ const tmConfirmationCalendarAdapter = (() => {
     vue.load = wrapped;
   }
 
-  function isNativeStatusSelect(select) {
-    if (!select?.options) return false;
-    const labels = new Set(Array.from(select.options, option => option.textContent.trim()));
-    return labels.has('Todos os Status Ativos...') && labels.has('Aberto') && labels.has('Enviado');
+  function findStatusControl(vnode) {
+    if (!vnode) return null;
+    const props = vnode.componentOptions?.propsData;
+    if (vnode.data?.model?.expression === 'filtros.status' &&
+        props?.type === 'select' && props.optionsData === 'id' && Array.isArray(props.optionsList)) {
+      return props;
+    }
+    for (const child of vnode.children || vnode.componentOptions?.children || []) {
+      const match = findStatusControl(child);
+      if (match) return match;
+    }
+    return null;
   }
 
-  function containsNativeStatusSelect(node) {
-    if (!node || (node.nodeType !== 1 && node.nodeType !== 11)) return false;
-    if (node.matches?.('select') && isNativeStatusSelect(node)) return true;
-    return Array.from(node.querySelectorAll?.('select') || []).some(isNativeStatusSelect);
-  }
+  function hookStatusRender(vue) {
+    const render = vue.$options.render;
+    const combined = { id: COMBINED_STATUS, search: 'Aberto + Enviado' };
+    let renderedOptions = null;
+    vue.$options.render = function () {
+      const vnode = render.apply(this, arguments);
+      const control = findStatusControl(vnode);
+      if (!control) return vnode;
+      const native = control.optionsList;
+      if (native.some(option => option.id === COMBINED_STATUS)) return vnode;
+      const openIndex = native.findIndex(option => String(option.id) === '0');
+      if (openIndex < 0 || !native.some(option => String(option.id) === '6')) return vnode;
 
-  function isStatusSelectMutation(record) {
-    const target = record.target?.nodeType === 1 ? record.target : record.target?.parentElement;
-    if (isNativeStatusSelect(target?.closest?.('select'))) return true;
-    return [...record.addedNodes, ...record.removedNodes].some(containsNativeStatusSelect);
-  }
-
-  function stopObservingStatusOptions() {
-    optionObserver?.disconnect();
-    optionObserver = null;
-    optionObserverHost = null;
-  }
-
-  function observeStatusOptions(host) {
-    if (typeof MutationObserver === 'undefined') return;
-    if (optionObserver && optionObserverHost === host) return;
-    stopObservingStatusOptions();
-    optionObserverHost = host;
-    optionObserver = new MutationObserver(records => {
-      if (records.some(isStatusSelectMutation)) ensureCombinedStatus();
-    });
-    optionObserver.observe(host, { childList: true, subtree: true });
+      // Uma referência estável evita disparar o watch de optionsList a cada render.
+      if (!renderedOptions || renderedOptions.length !== native.length + 1 ||
+          renderedOptions[openIndex] !== combined ||
+          native.some((option, index) => option !== renderedOptions[index + Number(index >= openIndex)])) {
+        renderedOptions = native.slice();
+        renderedOptions.splice(openIndex, 0, combined);
+      }
+      control.optionsList = renderedOptions;
+      return vnode;
+    };
+    patchedViews.add(vue);
+    vue.$forceUpdate();
   }
 
   function ensureCombinedStatus() {
-    const active = document.querySelector('.nav-pills .nav-link.active');
-    if (active?.textContent.trim() !== 'Autorizações') {
-      stopObservingStatusOptions();
+    for (let node = document.getElementById('refresh-button'); node; node = node.parentElement) {
+      const vue = node.__vue__;
+      if (!vue?.filtros || !('status' in vue.filtros) || typeof vue.load !== 'function') continue;
+      if (patchedViews.has(vue)) return;
+      if (typeof vue.$options?.render !== 'function' || !findStatusControl(vue._vnode)) continue;
+
+      hookAuthorizationLoad(vue);
+      hookStatusRender(vue);
       return;
-    }
-    const card = document.getElementById('refresh-button')?.closest('.card');
-    if (!card) {
-      stopObservingStatusOptions();
-      return;
-    }
-    observeStatusOptions(card);
-    const select = Array.from(card?.querySelectorAll('select') || []).find(select => {
-      return isNativeStatusSelect(select);
-    });
-    if (!select) return;
-    let vue = null;
-    for (let node = select; node; node = node.parentElement) {
-      if (node.__vue__?.filtros && typeof node.__vue__.load === 'function') {
-        vue = node.__vue__;
-        break;
-      }
-    }
-    if (!vue) return;
-    hookAuthorizationLoad(vue);
-    if (!Array.from(select.options).some(option => option.value === COMBINED_STATUS)) {
-      const open = Array.from(select.options).find(option => option.value === '0');
-      if (!open) return;
-      const option = document.createElement('option');
-      option.value = COMBINED_STATUS;
-      option.textContent = 'Aberto + Enviado';
-      select.insertBefore(option, open);
-    }
-    // O Vue pode remontar o select após outro filtro mudar.
-    if (vue.filtros.status === COMBINED_STATUS && select.value !== COMBINED_STATUS) {
-      select.value = COMBINED_STATUS;
     }
   }
 

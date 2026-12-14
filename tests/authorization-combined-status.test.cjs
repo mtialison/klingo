@@ -96,27 +96,43 @@ test('outro status preserva o load nativo e descarta resposta combinada atrasada
   assert.equal(vue.dados, undefined);
 });
 
-test('opção fica acima de Aberto apenas no filtro, sem alterar lista compartilhada de edição', () => {
-  const original = [{ id: 0, search: 'Aberto' }, { id: 6, search: 'Enviado' }];
-  const input = { listaJson: original };
-  const vue = { filtros: {}, load() {} };
-  const parent = { __vue__: vue };
-  const select = { __vue__: input, parentElement: parent,
-    options: ['', '0', '6'].map((value, i) => ({ value,
-      textContent: ['Todos os Status Ativos...', 'Aberto', 'Enviado'][i] })),
-    insertBefore(option, before) { this.options.splice(this.options.indexOf(before), 0, option); } };
+test('Vue recria o seletor com Aberto + Enviado e mantém o status selecionado', () => {
+  let original = [{ id: 0, search: 'Aberto' }, { id: 6, search: 'Enviado' }];
+  const field = expression => ({
+    data: { model: { expression } },
+    componentOptions: { propsData: { type: 'select', optionsData: 'id', optionsList: original } }
+  });
+  const render = () => ({ children: [field('filtros.status'), field('edicao.status')] });
+  const vue = {
+    filtros: { status: 'tm-open-sent' },
+    load() {},
+    $options: { render },
+    _vnode: render(),
+    $forceUpdate() { this._vnode = this.$options.render.call(this); }
+  };
+  const refresh = { parentElement: { __vue__: vue } };
   const source = fs.readFileSync(filename, 'utf8');
   let ensure;
   vm.runInNewContext(source, { document: {
-    createElement: () => ({}),
-    querySelector: () => ({ textContent: 'Autorizações' }),
-    getElementById: () => ({ closest: () => ({ querySelectorAll: () => [select] }) })
+    querySelector: () => ({ textContent: 'Visão Geral' }),
+    getElementById: () => refresh
   }, tmRuntime: { register(_name, callback) { ensure = callback; } } });
-  ensure(); ensure();
-  assert.equal(select.options.length, 4);
-  assert.equal(select.options[1].textContent, 'Aberto + Enviado');
-  assert.equal(select.options[2].textContent, 'Aberto');
+  const list = index => vue._vnode.children[index].componentOptions.propsData.optionsList;
+  ensure();
+  assert.deepEqual(Array.from(list(0), row => row.id), ['tm-open-sent', 0, 6]);
+  assert.equal(list(0)[0].search, 'Aberto + Enviado');
+  const first = list(0);
+  ensure();
+  vue.$forceUpdate();
+  assert.equal(list(0), first);
+  assert.equal(list(1), original);
   assert.equal(original.length, 2);
+  original = [{ id: '6', search: 'Enviado' }, { id: '0', search: 'Aberto' }];
+  vue.$forceUpdate();
+  const options = list(0);
+  assert.deepEqual(Array.from(options, row => row.id), ['6', 'tm-open-sent', '0']);
+  assert.ok(options.some(row => row.id === vue.filtros.status));
+  assert.equal(list(1), original);
 });
 
 function filteredServer(totals = { '0': 250, '6': 250 }) {
