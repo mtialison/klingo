@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         klingo (testes)
 // @namespace    http://tampermonkey.net/klingo-testes
-// @version      2.23
+// @version      2.24
 // @description  🐒
 // @match        https://*.klingo.app/*
 // @updateURL    https://raw.githubusercontent.com/mtialison/klingo/testes-codex/klingo.test.user.js
@@ -14427,7 +14427,7 @@ const tmConfirmationCalendarAdapter = (() => {
   const ROUTE = '#/autorizacoes/lista';
   const REGISTER = 'button[title="Registrar Autorização"], button[data-original-title="Registrar Autorização"]';
   const SAVE = '#autorizarModal.show .modal-footer button.btn-success';
-  const HIDDEN = 'data-tm-authorization-awaiting-send';
+  const LOCK = 'data-tm-authorization-awaiting-send';
   const SEND_REQUIRED = 'Marque a solicitação como enviada antes de registrar a autorização.';
   const CHECK_FAILED = 'Não foi possível conferir o status da solicitação. Atualize a lista e tente novamente.';
   let list = null;
@@ -14453,8 +14453,16 @@ const tmConfirmationCalendarAdapter = (() => {
   }
 
   function updateButtons() {
-    list?.querySelectorAll(REGISTER).forEach(button => {
-      button.toggleAttribute(HIDDEN, readRow(button).open);
+    list?.querySelectorAll(`${REGISTER}, button[${LOCK}]`).forEach(button => {
+      if (button.matches(REGISTER) && readRow(button).open) {
+        if (!button.disabled) {
+          button.disabled = true;
+          button.setAttribute(LOCK, '');
+        }
+      } else if (button.hasAttribute(LOCK)) {
+        button.disabled = false;
+        button.removeAttribute(LOCK);
+      }
     });
   }
 
@@ -14521,8 +14529,5 @@ const tmConfirmationCalendarAdapter = (() => {
     }
   }, true);
 
-  const style = document.createElement('style');
-  style.textContent = `#lista-pacientes button[${HIDDEN}] { display: none !important; }`;
-  document.head.appendChild(style);
   tmRuntime.register('envio antes de registrar autorização', watchList, [ROUTE]);
 })();

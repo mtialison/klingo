@@ -19,12 +19,17 @@ function setup() {
   const window = { location: { hash: '#/autorizacoes/lista' }, alert: message => alerts.push(message) };
 
   function button(saving) {
+    const attributes = new Set();
     const control = {
       isConnected: true,
+      disabled: false,
+      hidden: false,
       closest: selector => selector === 'button' ? control : saving ? currentModal : row,
       matches: selector => saving ? selector.startsWith('#autorizarModal') : selector.includes('Registrar Autorização'),
-      toggleAttribute(_name, hidden) { this.hidden = hidden; },
-      click: () => click(control)
+      setAttribute: name => attributes.add(name),
+      hasAttribute: name => attributes.has(name),
+      removeAttribute: name => attributes.delete(name),
+      click: () => control.disabled ? undefined : click(control)
     };
     return control;
   }
@@ -47,7 +52,6 @@ function setup() {
     window,
     document: {
       addEventListener(name, fn, capture) { assert.equal(name, 'click'); assert.equal(capture, true); listener = fn; },
-      createElement: () => ({}), head: { appendChild() {} },
       getElementById: id => id === 'refresh-button' ? { __vue__: view } : { querySelectorAll: () => [register] }
     },
     MutationObserver: class {
@@ -62,13 +66,16 @@ function setup() {
     closeModal() { currentModal = null; } };
 }
 
-test('cada retorno a Aberto esconde o registro mesmo com data de envio anterior', async () => {
+test('cada retorno a Aberto mantém o botão visível e desativado mesmo com envio anterior', async () => {
   const f = setup();
-  assert.equal(f.register.hidden, false);
+  assert.equal(f.register.disabled, false);
   f.badge.textContent = 'Aberto';
   f.record.in_status = '0';
   f.refreshButtons();
-  assert.equal(f.register.hidden, true);
+  assert.equal(f.register.hidden, false);
+  assert.equal(f.register.disabled, true);
+  await f.register.click();
+  assert.equal(f.alerts.length, 0);
   await f.click(f.register);
   assert.equal(f.native.length, 0);
   assert.equal(f.reads.length, 0);
@@ -78,9 +85,20 @@ test('cada retorno a Aberto esconde o registro mesmo com data de envio anterior'
   f.record.in_status = '6';
   f.refreshButtons();
   assert.equal(f.register.hidden, false);
-  await f.click(f.register);
+  assert.equal(f.register.disabled, false);
+  await f.register.click();
   assert.deepEqual(f.native, [f.register]);
   assert.deepEqual(f.reads, ['123']);
+});
+
+test('preserva bloqueios feitos pelo Klingo ao voltar de Aberto para Enviado', () => {
+  const f = setup();
+  f.register.disabled = true;
+  f.badge.textContent = 'Aberto';
+  f.refreshButtons();
+  f.badge.textContent = 'Enviado';
+  f.refreshButtons();
+  assert.equal(f.register.disabled, true);
 });
 
 test('bloqueia abertura e gravação quando a lista ainda mostra Enviado mas o servidor já voltou a Aberto', async () => {
