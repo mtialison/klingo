@@ -6,129 +6,91 @@ const path = require('node:path');
 
 const script = fs.readFileSync(path.join(__dirname, '../src/46-autorizacoes-exigir-envio.js'), 'utf8');
 
-function setup() {
-  const badge = { textContent: 'Enviado' };
-  const number = { textContent: '123', parentElement: { previousElementSibling: badge } };
-  const row = { querySelector: () => ({ parentElement: number }) };
-  const modal = { querySelector: () => ({ textContent: '#123' }) };
-  const record = { id_solicitacao_autorizacao: 123, in_status: 6,
-    dt_envio: '2026-12-14 09:00:00', id_usuario_envio: 19 };
-  const alerts = [], reads = [], native = [];
-  let listener, refreshButtons, watchList;
-  let currentModal = modal;
-  const window = { location: { hash: '#/autorizacoes/lista' }, alert: message => alerts.push(message) };
-
-  function button(saving) {
-    const attributes = new Set();
-    const control = {
-      isConnected: true,
-      disabled: false,
-      hidden: false,
-      closest: selector => selector === 'button' ? control : saving ? currentModal : row,
-      matches: selector => saving ? selector.startsWith('#autorizarModal') : selector.includes('Registrar Autorização'),
-      setAttribute: name => attributes.add(name),
-      hasAttribute: name => attributes.has(name),
-      removeAttribute: name => attributes.delete(name),
-      click: () => control.disabled ? undefined : click(control)
-    };
-    return control;
-  }
-
-  async function click(control) {
-    let prevented = false;
-    await listener({ target: { closest: () => control },
-      preventDefault() { prevented = true; }, stopImmediatePropagation() {} });
-    if (!prevented) native.push(control);
-  }
-
-  const register = button(false);
-  const save = button(true);
-  const view = { filtros: { status: '' }, axios: { async post(url, { q }) {
-    reads.push(q[0].parms.id_solicitacao_autorizacao);
-    assert.equal(url, '/aql?a=solicitacao_autorizacoes.index');
-    return { data: { lista: { status: 200, data: [record] } } };
-  } } };
+function setup(records) {
+  const calls = [];
+  const save = () => 'salvamento nativo';
+  const view = {
+    filtros: { status: '' },
+    dados: { data: records },
+    autorizar(record) { calls.push(record); return 'modal nativo'; },
+    autorizar_save: save,
+    $forceUpdate() { this.updates = (this.updates || 0) + 1; },
+    $options: {
+      render() {
+        return { children: [{ data: { attrs: { id: 'lista-pacientes' } },
+          children: this.dados.data.map((record, key) => ({
+            key,
+            data: { staticClass: 'card mb-2 dashcard' },
+            children: [
+              { tag: 'button', data: { attrs: { title: 'Marcar como enviada' } } },
+              { children: [{ tag: 'button', data: { attrs: {
+                title: 'Registrar Autorização', disabled: record.nativeDisabled
+              } } }] }
+            ]
+          }))
+        }] };
+      }
+    }
+  };
+  const window = { location: { hash: '#/autorizacoes/lista' } };
+  let install;
   vm.runInNewContext(script, {
     window,
-    document: {
-      addEventListener(name, fn, capture) { assert.equal(name, 'click'); assert.equal(capture, true); listener = fn; },
-      getElementById: id => id === 'refresh-button' ? { __vue__: view } : { querySelectorAll: () => [register] }
-    },
-    MutationObserver: class {
-      constructor(fn) { refreshButtons = fn; }
-      disconnect() {}
-      observe() {}
-    },
-    tmRuntime: { register(_name, fn) { watchList = fn; } }
+    document: { getElementById: id => id === 'lista-pacientes'
+      ? { parentElement: { __vue__: view } } : null },
+    tmRuntime: { register(_name, fn) { install = fn; } }
   });
-  watchList();
-  return { register, save, badge, record, alerts, reads, native, refreshButtons, click, view,
-    closeModal() { currentModal = null; } };
+
+  function buttons() {
+    const tree = view.$options.render.call(view);
+    return Array.from(tree.children[0].children, row => ({
+      send: row.children[0].data.attrs,
+      register: row.children[1].children[0].data.attrs
+    }));
+  }
+
+  return { view, window, install, buttons, calls, save };
 }
 
-test('cada retorno a Aberto mantém o botão visível e desativado mesmo com envio anterior', async () => {
-  const f = setup();
-  assert.equal(f.register.disabled, false);
-  f.badge.textContent = 'Aberto';
-  f.record.in_status = '0';
-  f.refreshButtons();
-  assert.equal(f.register.hidden, false);
-  assert.equal(f.register.disabled, true);
-  await f.register.click();
-  assert.equal(f.alerts.length, 0);
-  await f.click(f.register);
-  assert.equal(f.native.length, 0);
-  assert.equal(f.reads.length, 0);
-  assert.match(f.alerts[0], /Marque a solicitação como enviada/);
+test('somente Aberto desativa Registrar Autorização, inclusive com envio antigo', () => {
+  const records = [0, '0', 6, '6', 1, 2, 3, 4, 5, 9, 10, 11, 12, null, undefined]
+    .map(in_status => ({ in_status, dt_envio: '2026-12-14' }));
+  const f = setup(records);
+  f.install();
 
-  f.badge.textContent = 'Enviado';
-  f.record.in_status = '6';
-  f.refreshButtons();
-  assert.equal(f.register.hidden, false);
-  assert.equal(f.register.disabled, false);
-  await f.register.click();
-  assert.deepEqual(f.native, [f.register]);
-  assert.deepEqual(f.reads, ['123']);
+  const buttons = f.buttons();
+  assert.deepEqual(buttons.map(row => !!row.register.disabled),
+    records.map((_, index) => index < 2));
+  assert.ok(buttons.every(row => !row.register.hidden && !row.send.disabled));
+  for (const record of records) f.view.autorizar(record);
+  assert.deepEqual(f.calls, records.slice(2));
+  assert.equal(f.view.autorizar_save, f.save);
 });
 
-test('preserva bloqueios feitos pelo Klingo ao voltar de Aberto para Enviado', () => {
-  const f = setup();
-  f.register.disabled = true;
-  f.badge.textContent = 'Aberto';
-  f.refreshButtons();
-  f.badge.textContent = 'Enviado';
-  f.refreshButtons();
-  assert.equal(f.register.disabled, true);
+test('o mesmo cartão é desbloqueado ao enviar, bloqueado ao reabrir e reavaliado após troca de resultados', () => {
+  const record = { in_status: 0 };
+  const f = setup([record]);
+  f.install();
+  assert.equal(f.buttons()[0].register.disabled, true);
+  record.in_status = 6;
+  assert.equal(f.buttons()[0].register.disabled, undefined);
+  assert.equal(f.view.autorizar(record), 'modal nativo');
+  record.in_status = 0;
+  assert.equal(f.buttons()[0].register.disabled, true);
+  assert.equal(f.view.autorizar(record), undefined);
+
+  f.view.dados.data = [{ in_status: 11 }, { in_status: 0 }];
+  assert.deepEqual(f.buttons().map(row => !!row.register.disabled), [false, true]);
 });
 
-test('bloqueia abertura e gravação quando a lista ainda mostra Enviado mas o servidor já voltou a Aberto', async () => {
-  const f = setup();
-  f.record.in_status = 0;
-  await f.click(f.register);
-  await f.click(f.save);
-  assert.equal(f.native.length, 0);
-  assert.deepEqual(f.reads, ['123', '123']);
-  assert.ok(f.alerts.every(message => /Marque a solicitação como enviada/.test(message)));
-
-  f.record.in_status = 6;
-  await f.click(f.save);
-  assert.deepEqual(f.native, [f.save]);
-});
-
-test('não continua quando não consegue verificar a solicitação ou quando o operador fecha o modal', async () => {
-  const f = setup();
-  f.record.id_solicitacao_autorizacao = 456;
-  await f.click(f.save);
-  assert.equal(f.native.length, 0);
-  assert.match(f.alerts[0], /Não foi possível conferir/);
-
-  f.record.id_solicitacao_autorizacao = 123;
-  const post = f.view.axios.post;
-  f.view.axios.post = (...args) => {
-    f.closeModal();
-    return post(...args);
-  };
-  await f.click(f.save);
-  assert.equal(f.native.length, 0);
-  assert.equal(f.alerts.length, 1);
+test('preserva a renderização e os bloqueios nativos, sem aplicar a regra duas vezes', () => {
+  const f = setup([{ in_status: 6, nativeDisabled: true }]);
+  f.window.location.hash = '#/autorizacoes/visao';
+  f.install();
+  assert.equal(f.view.updates, undefined);
+  f.window.location.hash = '#/autorizacoes/lista';
+  f.install();
+  f.install();
+  assert.equal(f.view.updates, 1);
+  assert.equal(f.buttons()[0].register.disabled, true);
 });
